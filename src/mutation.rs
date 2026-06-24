@@ -179,7 +179,12 @@ impl<Q: MutationCapability> MutationsStorage<Q> {
         let mut storage_clone = self.storage;
         let mut storage = self.storage.write();
 
-        let mutation_data = storage.get_mut(&mutation).unwrap();
+        // The mutation may already be gone from storage during teardown (e.g. on
+        // window close), where unwrapping panics inside a destructor and aborts.
+        // There are no tasks left to update in that case, so bail out.
+        let Some(mutation_data) = storage.get_mut(&mutation) else {
+            return;
+        };
 
         // Spawn clean up task if there no more reactive contexts
         if mutation_data.reactive_contexts.lock().unwrap().is_empty() {
