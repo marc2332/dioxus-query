@@ -1,6 +1,6 @@
 use core::fmt;
 use std::{
-    cell::{Ref, RefCell},
+    cell::{Cell, Ref, RefCell},
     collections::{HashMap, HashSet},
     future::Future,
     hash::Hash,
@@ -160,6 +160,7 @@ struct QuerySuspenseData {
 pub struct QueryData<Q: QueryCapability> {
     state: Rc<RefCell<QueryStateData<Q>>>,
     reactive_contexts: Arc<Mutex<HashSet<ReactiveContext>>>,
+    mounted_subscribers: Rc<Cell<usize>>,
 
     suspense_task: Rc<RefCell<Option<QuerySuspenseData>>>,
     interval_task: Rc<RefCell<Option<(Duration, Task)>>>,
@@ -171,6 +172,7 @@ impl<Q: QueryCapability> Clone for QueryData<Q> {
         Self {
             state: self.state.clone(),
             reactive_contexts: self.reactive_contexts.clone(),
+            mounted_subscribers: self.mounted_subscribers.clone(),
 
             suspense_task: self.suspense_task.clone(),
             interval_task: self.interval_task.clone(),
@@ -186,17 +188,21 @@ impl<Q: QueryCapability> QueriesStorage<Q> {
         }
     }
 
-    fn insert_or_get_query(&mut self, query: Query<Q>) -> QueryData<Q> {
+    fn mount_query(&mut self, query: Query<Q>) -> QueryData<Q> {
         let query_clone = query.clone();
         let mut storage = self.storage.write();
 
         let query_data = storage.entry(query).or_insert_with(|| QueryData {
             state: Rc::new(RefCell::new(QueryStateData::Pending)),
             reactive_contexts: Arc::default(),
+            mounted_subscribers: Rc::default(),
             suspense_task: Rc::default(),
             interval_task: Rc::default(),
             clean_task: Rc::default(),
         });
+        query_data
+            .mounted_subscribers
+            .set(query_data.mounted_subscribers.get() + 1);
         let query_data_clone = query_data.clone();
 
         // Cancel clean task
@@ -239,28 +245,44 @@ impl<Q: QueryCapability> QueriesStorage<Q> {
         query_data.clone()
     }
 
-    fn update_tasks(&mut self, query: Query<Q>) {
-        let mut storage_clone = self.storage;
-        let mut storage = self.storage.write();
+    fn unmount_query(&self, query: Query<Q>) {
+        let storage = self.storage.peek();
+        let Some(query_data) = storage.get(&query) else {
+            return;
+        };
 
-        let query_data = storage.get_mut(&query).unwrap();
+        query_data
+            .mounted_subscribers
+            .set(query_data.mounted_subscribers.get() - 1);
+        self.schedule_cleanup(query, query_data);
+    }
 
-        // Cancel interval task
+    fn schedule_cleanup(&self, query: Query<Q>, query_data: &QueryData<Q>) {
+        if query_data.mounted_subscribers.get() != 0 {
+            return;
+        }
+
         if let Some((_, interval_task)) = query_data.interval_task.take() {
             interval_task.cancel();
         }
 
-        // Spawn clean up task if there no more reactive contexts
-        if query_data.reactive_contexts.lock().unwrap().is_empty() {
-            *query_data.clean_task.borrow_mut() = Some(spawn_forever(async move {
-                // Wait as long as the stale time is configured
-                time::sleep(query.clean_time).await;
-
-                // Finally clear the query
-                let mut storage = storage_clone.write();
-                storage.remove(&query);
-            }));
+        if let Some(clean_task) = query_data.clean_task.take() {
+            clean_task.cancel();
         }
+
+        let mut storage = self.storage;
+        let mounted_subscribers = query_data.mounted_subscribers.clone();
+        *query_data.clean_task.borrow_mut() = Some(spawn_forever(async move {
+            time::sleep(query.clean_time).await;
+
+            let mut storage = storage.write();
+            if storage.get(&query).is_some_and(|current| {
+                Rc::ptr_eq(&current.mounted_subscribers, &mounted_subscribers)
+                    && mounted_subscribers.get() == 0
+            }) {
+                storage.remove(&query);
+            }
+        }));
     }
 
     pub async fn get(get_query: GetQuery<Q>) -> QueryReader<Q> {
@@ -278,6 +300,7 @@ impl<Q: QueryCapability> QueriesStorage<Q> {
             .or_insert_with(|| QueryData {
                 state: Rc::new(RefCell::new(QueryStateData::Pending)),
                 reactive_contexts: Arc::default(),
+                mounted_subscribers: Rc::default(),
                 suspense_task: Rc::default(),
                 interval_task: Rc::default(),
                 clean_task: Rc::default(),
@@ -312,17 +335,7 @@ impl<Q: QueryCapability> QueriesStorage<Q> {
             };
         }
 
-        // Spawn clean up task if there no more reactive contexts
-        if query_data.reactive_contexts.lock().unwrap().is_empty() {
-            *query_data.clean_task.borrow_mut() = Some(spawn_forever(async move {
-                // Wait as long as the stale time is configured
-                time::sleep(query.clean_time).await;
-
-                // Finally clear the query
-                let mut storage = storage.storage.write();
-                storage.remove(&query);
-            }));
-        }
+        storage.schedule_cleanup(query, &query_data);
 
         QueryReader {
             state: query_data.state,
@@ -713,12 +726,11 @@ pub fn use_query<Q: QueryCapability>(query: Query<Q>) -> UseQuery<Q> {
         None => provide_root_context(QueriesStorage::<Q>::new_in_root()),
     };
 
-    let mut make_query = |query: &Query<Q>, mut prev_query: Option<Query<Q>>| {
-        let query_data = storage.insert_or_get_query(query.clone());
+    let mut make_query = |query: &Query<Q>, prev_query: Option<Query<Q>>| {
+        let query_data = storage.mount_query(query.clone());
 
-        // Update the query tasks if there has been a change in the query
-        if let Some(prev_query) = prev_query.take() {
-            storage.update_tasks(prev_query);
+        if let Some(prev_query) = prev_query {
+            storage.unmount_query(prev_query);
         }
 
         // Immediately run the query if enabled and the value is stale
@@ -740,12 +752,7 @@ pub fn use_query<Q: QueryCapability>(query: Query<Q>) -> UseQuery<Q> {
         make_query(&query, Some(prev));
     }
 
-    // Update the query tasks when the scope is dropped
-    use_drop({
-        move || {
-            storage.update_tasks(current_query.peek().clone());
-        }
-    });
+    use_drop(move || storage.unmount_query(current_query.peek().clone()));
 
     UseQuery {
         query: current_query,
